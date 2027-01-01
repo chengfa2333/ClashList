@@ -1,0 +1,98 @@
+name: Convert List to MRS
+
+on:
+  push:
+    branches:
+      - stream
+      - main
+    paths:
+      - "*.list"
+      - ".github/workflows/convert-mrs.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  convert:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download Mihomo
+        run: |
+          TAG=$(curl -fsSL https://api.github.com/repos/MetaCubeX/mihomo/releases/latest | jq -r '.tag_name')
+          echo "Downloading mihomo ${TAG}"
+          curl -fsSL "https://github.com/MetaCubeX/mihomo/releases/download/${TAG}/mihomo-linux-amd64-compatible-${TAG}.gz" | gunzip > ./mihomo
+          chmod +x ./mihomo
+          ./mihomo -v
+
+      - name: Convert list files to mrs
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/mrs_work
+          for file in *.list; do
+            [ -f "$file" ] || continue
+            base="${file%.list}"
+
+            # Extract DOMAIN and DOMAIN-SUFFIX into mihomo domain text format
+            awk -F',' '
+              {
+                gsub(/\r$/, "")
+                sub(/^[[:space:]]+/, "")
+                sub(/[[:space:]]+$/, "")
+                if ($0 == "" || $0 ~ /^#/) next
+                type = $1
+                val = $2
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", type)
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", val)
+                if (type == "DOMAIN" && val != "") print val
+                else if (type == "DOMAIN-SUFFIX" && val != "") print "+." val
+              }
+            ' "$file" | sort -u > "/tmp/mrs_work/${base}.domain.txt"
+
+            if [ -s "/tmp/mrs_work/${base}.domain.txt" ]; then
+              ./mihomo convert-ruleset domain text "/tmp/mrs_work/${base}.domain.txt" "${base}.mrs"
+              echo "Generated ${base}.mrs ($(wc -l < "/tmp/mrs_work/${base}.domain.txt") domain rules)"
+            fi
+
+            # Extract IP-CIDR and IP-CIDR6 into mihomo ipcidr text format
+            awk -F',' '
+              {
+                gsub(/\r$/, "")
+                sub(/^[[:space:]]+/, "")
+                sub(/[[:space:]]+$/, "")
+                if ($0 == "" || $0 ~ /^#/) next
+                type = $1
+                val = $2
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", type)
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", val)
+                if ((type == "IP-CIDR" || type == "IP-CIDR6") && val != "") print val
+              }
+            ' "$file" | sort -u > "/tmp/mrs_work/${base}.ip.txt"
+
+            if [ -s "/tmp/mrs_work/${base}.ip.txt" ]; then
+              ./mihomo convert-ruleset ipcidr text "/tmp/mrs_work/${base}.ip.txt" "${base}-ip.mrs"
+              echo "Generated ${base}-ip.mrs ($(wc -l < "/tmp/mrs_work/${base}.ip.txt") ipcidr rules)"
+            fi
+          done
+
+      - name: Verify ProxyLite.mrs round-trip
+        run: |
+          ./mihomo convert-ruleset domain mrs ProxyLite.mrs /tmp/mrs_work/verify_ProxyLite.txt
+          echo "=== Verified ProxyLite.mrs entries ==="
+          cat /tmp/mrs_work/verify_ProxyLite.txt
+          test "$(wc -l < /tmp/mrs_work/verify_ProxyLite.txt)" -eq 22
+
+      - name: Commit and push generated mrs files
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add *.mrs
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: auto-convert list rules to mrs [skip ci]"
+            git push
+          else
+            echo "No changes to commit."
+          fi
